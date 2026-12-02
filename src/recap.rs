@@ -122,8 +122,12 @@ pub fn previous_months(today: &str, n: i64) -> Result<Vec<(String, String)>, Str
 /// `month` (`YYYY-MM`) as the 1st through its last day, ending at `today`
 /// for the current month. A month that hasn't started yet is an error.
 pub fn month_range(month: &str, today: &str) -> Result<(String, String), String> {
+    // The round trip rejects what strptime is lenient about: "26-11" (year
+    // 26), "2026-1", a sign or leading space.
     let start = Date::strptime("%Y-%m-%d", format!("{month}-01"))
-        .map_err(|_| format!("⚠️ Invalid month {month:?} - use YYYY-MM."))?;
+        .ok()
+        .filter(|d| d.strftime("%Y-%m").to_string() == month)
+        .ok_or_else(|| format!("⚠️ Invalid month {month:?} - use YYYY-MM."))?;
     let today = parse_today(today)?;
     if start > today {
         return Err("⚠️ That month hasn't started yet.".to_string());
@@ -536,6 +540,9 @@ mod tests {
         assert!(month_range("2026-13", "2026-12-02").is_err());
         assert!(month_range("2026-11-05", "2026-12-02").is_err());
         assert!(month_range("November", "2026-12-02").is_err());
+        for lenient in ["26-11", "2026-1", "+2026-11", " 2026-11"] {
+            assert!(month_range(lenient, "2026-12-02").is_err(), "{lenient:?}");
+        }
     }
 
     // --- resolve_day_or_range ---

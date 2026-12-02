@@ -342,8 +342,8 @@ your own use.
 period: no dates = this month, one date = just that day, both = the range
 (up to a year). For a whole past month, use `month:` instead: it suggests
 the last 3 months by name, or type any month as `YYYY-MM` (the current
-month runs to today). `month:` can't be combined with `start:`/`end:`. The reply is a short message with a `.md` file attached,
-holding:
+month runs to today). `month:` can't be combined with `start:`/`end:`.
+The reply is a short message with a `.md` file attached, holding:
 
 - **Standup discipline** - per member: days expected (working days the bot
   recorded, minus leave and sick days), leave and sick day counts, missed

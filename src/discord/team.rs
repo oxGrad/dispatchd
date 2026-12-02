@@ -508,7 +508,7 @@ pub async fn handle_performance(
     let start = get_option_string(options, "start");
     let end = get_option_string(options, "end");
     let range = match (get_option_string(options, "month"), &start, &end) {
-        (Some(month), None, None) => recap::month_range(&month, &today),
+        (Some(month), None, None) => recap::month_range(month.trim(), &today),
         (Some(_), _, _) => Err("⚠️ Use either month or start/end, not both.".to_string()),
         (None, _, _) => {
             recap::resolve_month_or_range(start.as_deref(), end.as_deref(), &today, 366)
@@ -648,7 +648,7 @@ pub async fn handle_autocomplete(
     let opts = &autocomplete.data.options;
     let response = match subcommand(opts) {
         // performance's only autocomplete option is `month`
-        Some(("performance", _)) => month_choices(timezone),
+        Some(("performance", sub_opts)) => month_choices(sub_opts, timezone),
         _ => member_choices(opts, db),
     };
 
@@ -660,8 +660,21 @@ pub async fn handle_autocomplete(
     }
 }
 
-fn month_choices(timezone: &TimeZone) -> CreateAutocompleteResponse {
-    match recap::previous_months(&entries::today_in(timezone), 3) {
+/// The last 3 months matching what's typed so far (by name or `YYYY-MM`).
+/// No match = no suggestions, so Discord submits the typed month instead
+/// of swapping in a suggestion on Enter.
+fn month_suggestions(today: &str, partial: &str) -> Result<Vec<(String, String)>, String> {
+    let partial = partial.trim().to_lowercase();
+    let mut months = recap::previous_months(today, 3)?;
+    months.retain(|(name, value)| {
+        name.to_lowercase().contains(&partial) || value.starts_with(&partial)
+    });
+    Ok(months)
+}
+
+fn month_choices(opts: &[CommandDataOption], timezone: &TimeZone) -> CreateAutocompleteResponse {
+    let partial = get_option_string(opts, "month").unwrap_or_default();
+    match month_suggestions(&entries::today_in(timezone), &partial) {
         Ok(months) => CreateAutocompleteResponse::new().set_choices(
             months
                 .into_iter()
@@ -701,7 +714,7 @@ fn member_choices(
             CreateAutocompleteResponse::new().set_choices(choices)
         }
         Err(e) => {
-            eprintln!("failed to load roster for /team remind autocomplete: {e}");
+            eprintln!("failed to load roster for /team member autocomplete: {e}");
             CreateAutocompleteResponse::new()
         }
     }
@@ -953,6 +966,22 @@ mod tests {
 
     fn t(s: &str) -> Time {
         Time::strptime("%H:%M", s).unwrap()
+    }
+
+    #[test]
+    fn month_suggestions_filter_by_what_is_typed() {
+        let values = |partial| -> Vec<String> {
+            month_suggestions("2026-12-02", partial)
+                .unwrap()
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect()
+        };
+        assert_eq!(values(""), ["2026-11", "2026-10", "2026-09"]);
+        assert_eq!(values("Oct"), ["2026-10"]);
+        assert_eq!(values("2026-1"), ["2026-11", "2026-10"]);
+        // a month outside the suggestions: none, so the typed value is sent
+        assert!(values("2026-05").is_empty());
     }
 
     #[test]
