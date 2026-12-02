@@ -104,6 +104,37 @@ pub fn month_bounds(today: &str) -> Result<(String, String), String> {
     Ok(format_range(today.first_of_month(), today.last_of_month()))
 }
 
+/// The `n` months before `today`'s, most recent first, as
+/// `("November 2026", "2026-11")` - `/team performance month:`'s suggestions.
+pub fn previous_months(today: &str, n: i64) -> Result<Vec<(String, String)>, String> {
+    let first = parse_today(today)?.first_of_month();
+    Ok((1..=n)
+        .map(|i| {
+            let month = first - i.months();
+            (
+                month.strftime("%B %Y").to_string(),
+                month.strftime("%Y-%m").to_string(),
+            )
+        })
+        .collect())
+}
+
+/// `month` (`YYYY-MM`) as the 1st through its last day, ending at `today`
+/// for the current month. A month that hasn't started yet is an error.
+pub fn month_range(month: &str, today: &str) -> Result<(String, String), String> {
+    // The round trip rejects what strptime is lenient about: "26-11" (year
+    // 26), "2026-1", a sign or leading space.
+    let start = Date::strptime("%Y-%m-%d", format!("{month}-01"))
+        .ok()
+        .filter(|d| d.strftime("%Y-%m").to_string() == month)
+        .ok_or_else(|| format!("⚠️ Invalid month {month:?} - use YYYY-MM."))?;
+    let today = parse_today(today)?;
+    if start > today {
+        return Err("⚠️ That month hasn't started yet.".to_string());
+    }
+    Ok(format_range(start, start.last_of_month().min(today)))
+}
+
 fn resolve_range(
     start: Option<&str>,
     end: Option<&str>,
@@ -473,6 +504,45 @@ mod tests {
             month_bounds("2026-11-19").unwrap(),
             ("2026-11-01".into(), "2026-11-30".into())
         );
+    }
+
+    #[test]
+    fn previous_months_are_the_three_before_this_one_across_a_year() {
+        assert_eq!(
+            previous_months("2027-02-15", 3).unwrap(),
+            vec![
+                ("January 2027".into(), "2027-01".into()),
+                ("December 2026".into(), "2026-12".into()),
+                ("November 2026".into(), "2026-11".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn month_range_is_the_whole_month_and_handles_february() {
+        assert_eq!(
+            month_range("2026-02", "2026-12-02").unwrap(),
+            ("2026-02-01".into(), "2026-02-28".into())
+        );
+    }
+
+    #[test]
+    fn month_range_stops_at_today_in_the_current_month() {
+        assert_eq!(
+            month_range("2026-12", "2026-12-02").unwrap(),
+            ("2026-12-01".into(), "2026-12-02".into())
+        );
+    }
+
+    #[test]
+    fn month_range_rejects_a_future_or_malformed_month() {
+        assert!(month_range("2027-01", "2026-12-02").is_err());
+        assert!(month_range("2026-13", "2026-12-02").is_err());
+        assert!(month_range("2026-11-05", "2026-12-02").is_err());
+        assert!(month_range("November", "2026-12-02").is_err());
+        for lenient in ["26-11", "2026-1", "+2026-11", " 2026-11"] {
+            assert!(month_range(lenient, "2026-12-02").is_err(), "{lenient:?}");
+        }
     }
 
     // --- resolve_day_or_range ---
