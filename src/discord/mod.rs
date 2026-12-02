@@ -245,7 +245,9 @@ impl EventHandler for Handler {
                     progress::handle_autocomplete(&ctx, &autocomplete, &self.db, &self.timezone)
                         .await
                 }
-                "team" => team::handle_autocomplete(&ctx, &autocomplete, &self.db).await,
+                "team" => {
+                    team::handle_autocomplete(&ctx, &autocomplete, &self.db, &self.timezone).await
+                }
                 _ => {}
             },
             Interaction::Modal(modal) if modal.data.custom_id == todo::ADD_MODAL_ID => {
