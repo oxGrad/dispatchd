@@ -374,6 +374,9 @@ src/
                  1st of the month to today; `/team performance`, capped at
                  366 days) + month_bounds (the whole current month,
                  `/team leave list`'s no-dates default) +
+                 previous_months / month_range (`/team performance
+                 month:` - the last 3 months' suggestions, and a YYYY-MM
+                 month as its 1st to last day, capped at today) +
                  biweekly_range (`/recap-biweekly`'s
                  fixed 14 days ending yesterday) + recap_range/day_rows
                  (per-day todo+latest-update rows, bucketed
@@ -643,7 +646,10 @@ src/
                     build_performance) - is_lead-gated, ephemeral reply
                     with a `performance-<start>_<end>.md` attachment from
                     performance::format_performance_file, no dates = this
-                    month (resolve_month_or_range, 366 days), "No team
+                    month (resolve_month_or_range, 366 days), month:
+                    (autocomplete = the last 3 months via
+                    month_choices; not combinable with start/end) = that
+                    whole month (recap::month_range), "No team
                     members to report on." for an empty roster, and
                     pending_today_note (is_ritual_day) when the range
                     includes a today whose missed_recorded marker isn't

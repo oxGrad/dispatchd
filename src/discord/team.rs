@@ -75,7 +75,14 @@ pub fn command() -> CreateCommand {
             .add_sub_option(date_option(
                 "end",
                 "End date YYYY-MM-DD (default: this month)",
-            )),
+            ))
+            .add_sub_option(
+                date_option(
+                    "month",
+                    "A whole month YYYY-MM, instead of start/end (suggests the last 3)",
+                )
+                .set_autocomplete(true),
+            ),
         )
         .add_option(
             CreateCommandOption::new(
@@ -480,11 +487,11 @@ pub async fn handle_github(
     reply_in_chunks(ctx, command, body, "No GitHub activity.", "/team github").await;
 }
 
-/// `/team performance [start] [end]`: the per-member review report
+/// `/team performance [start] [end] [month]`: the per-member review report
 /// (`performance::performance`) as a `.md` attachment; no dates = this
-/// month. The "Expected" days come from the ticker's `missed_recorded`
-/// markers, so a range that includes today before the snapshot gets
-/// `pending_today_note`.
+/// month, `month` = that whole month. The "Expected" days come from the
+/// ticker's `missed_recorded` markers, so a range that includes today
+/// before the snapshot gets `pending_today_note`.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_performance(
     ctx: &SerenityContext,
@@ -500,29 +507,34 @@ pub async fn handle_performance(
     let today = entries::today_in(timezone);
     let start = get_option_string(options, "start");
     let end = get_option_string(options, "end");
+    let range = match (get_option_string(options, "month"), &start, &end) {
+        (Some(month), None, None) => recap::month_range(month.trim(), &today),
+        (Some(_), _, _) => Err("⚠️ Use either month or start/end, not both.".to_string()),
+        (None, _, _) => {
+            recap::resolve_month_or_range(start.as_deref(), end.as_deref(), &today, 366)
+        }
+    };
 
     let body = {
         let conn = db.lock().expect("db mutex poisoned");
         match members::is_lead(&conn, &discord_user_id) {
             Ok(false) => Err("⛔ This command is restricted to the tech lead.".to_string()),
-            Ok(true) => {
-                match recap::resolve_month_or_range(start.as_deref(), end.as_deref(), &today, 366) {
-                    Err(msg) => Err(msg),
-                    Ok((start, end)) => build_performance(
-                        &conn,
-                        &today,
-                        &start,
-                        &end,
-                        github_on.then_some(timezone),
-                        day_summary_time,
-                        run_on_weekends,
-                    )
-                    .map_err(|e| {
-                        eprintln!("failed to build /team performance: {e:#}");
-                        "⚠️ Something went wrong building the report.".to_string()
-                    }),
-                }
-            }
+            Ok(true) => match range {
+                Err(msg) => Err(msg),
+                Ok((start, end)) => build_performance(
+                    &conn,
+                    &today,
+                    &start,
+                    &end,
+                    github_on.then_some(timezone),
+                    day_summary_time,
+                    run_on_weekends,
+                )
+                .map_err(|e| {
+                    eprintln!("failed to build /team performance: {e:#}");
+                    "⚠️ Something went wrong building the report.".to_string()
+                }),
+            },
             Err(e) => {
                 eprintln!("failed to check is_lead: {e}");
                 Err("⚠️ Something went wrong checking permissions.".to_string())
@@ -631,8 +643,55 @@ pub async fn handle_autocomplete(
     ctx: &SerenityContext,
     autocomplete: &AutocompleteInteraction,
     db: &Arc<Mutex<Connection>>,
+    timezone: &TimeZone,
 ) {
     let opts = &autocomplete.data.options;
+    let response = match subcommand(opts) {
+        // performance's only autocomplete option is `month`
+        Some(("performance", sub_opts)) => month_choices(sub_opts, timezone),
+        _ => member_choices(opts, db),
+    };
+
+    if let Err(e) = autocomplete
+        .create_response(&ctx.http, CreateInteractionResponse::Autocomplete(response))
+        .await
+    {
+        eprintln!("failed to respond to /team autocomplete: {e}");
+    }
+}
+
+/// The last 3 months matching what's typed so far (by name or `YYYY-MM`).
+/// No match = no suggestions, so Discord submits the typed month instead
+/// of swapping in a suggestion on Enter.
+fn month_suggestions(today: &str, partial: &str) -> Result<Vec<(String, String)>, String> {
+    let partial = partial.trim().to_lowercase();
+    let mut months = recap::previous_months(today, 3)?;
+    months.retain(|(name, value)| {
+        name.to_lowercase().contains(&partial) || value.starts_with(&partial)
+    });
+    Ok(months)
+}
+
+fn month_choices(opts: &[CommandDataOption], timezone: &TimeZone) -> CreateAutocompleteResponse {
+    let partial = get_option_string(opts, "month").unwrap_or_default();
+    match month_suggestions(&entries::today_in(timezone), &partial) {
+        Ok(months) => CreateAutocompleteResponse::new().set_choices(
+            months
+                .into_iter()
+                .map(|(name, value)| AutocompleteChoice::new(name, value))
+                .collect(),
+        ),
+        Err(e) => {
+            eprintln!("failed to list months for /team performance autocomplete: {e}");
+            CreateAutocompleteResponse::new()
+        }
+    }
+}
+
+fn member_choices(
+    opts: &[CommandDataOption],
+    db: &Arc<Mutex<Connection>>,
+) -> CreateAutocompleteResponse {
     let partial = leave_subcommand(opts)
         .or_else(|| subcommand(opts))
         .and_then(|(_, opts)| get_option_string(opts, "member"))
@@ -644,7 +703,7 @@ pub async fn handle_autocomplete(
         members::roster(&conn)
     };
 
-    let response = match roster {
+    match roster {
         Ok(rows) => {
             let choices = rows
                 .into_iter()
@@ -655,16 +714,9 @@ pub async fn handle_autocomplete(
             CreateAutocompleteResponse::new().set_choices(choices)
         }
         Err(e) => {
-            eprintln!("failed to load roster for /team remind autocomplete: {e}");
+            eprintln!("failed to load roster for /team member autocomplete: {e}");
             CreateAutocompleteResponse::new()
         }
-    };
-
-    if let Err(e) = autocomplete
-        .create_response(&ctx.http, CreateInteractionResponse::Autocomplete(response))
-        .await
-    {
-        eprintln!("failed to respond to /team remind autocomplete: {e}");
     }
 }
 
@@ -914,6 +966,22 @@ mod tests {
 
     fn t(s: &str) -> Time {
         Time::strptime("%H:%M", s).unwrap()
+    }
+
+    #[test]
+    fn month_suggestions_filter_by_what_is_typed() {
+        let values = |partial| -> Vec<String> {
+            month_suggestions("2026-12-02", partial)
+                .unwrap()
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect()
+        };
+        assert_eq!(values(""), ["2026-11", "2026-10", "2026-09"]);
+        assert_eq!(values("Oct"), ["2026-10"]);
+        assert_eq!(values("2026-1"), ["2026-11", "2026-10"]);
+        // a month outside the suggestions: none, so the typed value is sent
+        assert!(values("2026-05").is_empty());
     }
 
     #[test]

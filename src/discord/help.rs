@@ -23,7 +23,7 @@ const HELP_TEXT: &str = "\
 `/recap start:<date> end:<date>` - (tech lead only) recap table, one per day; no dates = today, one date = just that day
 `/recap-biweekly` - (tech lead only) recap of the 14 days ending yesterday
   with GitHub configured, both become a per-deliverable report with no names; add `include_member_detail:True` for the per-day tables
-`/team performance start:<date> end:<date>` - (tech lead only) per-member review for a period; no dates = this month
+`/team performance start:<date> end:<date>` - (tech lead only) per-member review for a period; no dates = this month, or `month:` for a whole month (suggests the last 3)
 `/admin status` - (admin only) systemd + Discord health and version check
 `/admin upgrade` - (admin only) upgrade dispatchd to the latest release
 `/admin help` - admin-specific help
