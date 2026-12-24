@@ -15,6 +15,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/0007_entries_indexes.sql")),
         M::up(include_str!("migrations/0008_github.sql")),
         M::up(include_str!("migrations/0009_cutoffs_leave_carryover.sql")),
+        M::up(include_str!("migrations/0010_holidays.sql")),
     ])
 }
 
@@ -80,6 +81,7 @@ mod tests {
                 "github_prs",
                 "github_reviews",
                 "github_sync_state",
+                "holidays",
                 "member_leave",
                 "members",
                 "missed_submissions",
@@ -146,6 +148,7 @@ mod tests {
                 "github_prs",
                 "github_reviews",
                 "github_sync_state",
+                "holidays",
                 "member_leave",
                 "members",
                 "missed_submissions",
