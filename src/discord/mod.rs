@@ -129,9 +129,11 @@ impl EventHandler for Handler {
                     Some(("help", _)) => progress::handle_help(&ctx, &command).await,
                     _ => {}
                 },
-                // The `leave` subcommand group, ahead of the plain subcommands.
-                "team" if team::leave_subcommand(&command.data.options).is_some() => {
-                    if let Some((sub, opts)) = team::leave_subcommand(&command.data.options) {
+                // The subcommand groups, ahead of the plain subcommands.
+                "team" if team::group_subcommand(&command.data.options, "leave").is_some() => {
+                    if let Some((sub, opts)) =
+                        team::group_subcommand(&command.data.options, "leave")
+                    {
                         team::handle_leave(
                             &ctx,
                             &command,
@@ -140,6 +142,22 @@ impl EventHandler for Handler {
                             &self.db,
                             &self.timezone,
                             &self.rules,
+                            self.run_on_weekends,
+                        )
+                        .await
+                    }
+                }
+                "team" if team::group_subcommand(&command.data.options, "holiday").is_some() => {
+                    if let Some((sub, opts)) =
+                        team::group_subcommand(&command.data.options, "holiday")
+                    {
+                        team::handle_holiday(
+                            &ctx,
+                            &command,
+                            sub,
+                            opts,
+                            &self.db,
+                            &self.timezone,
                             self.run_on_weekends,
                         )
                         .await

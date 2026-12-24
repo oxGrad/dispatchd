@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::entries::short_date;
 
-const MAX_NAME_CHARS: usize = 80;
+pub const MAX_NAME_CHARS: usize = 80;
+pub const GONE: &str = "⚠️ That holiday no longer exists.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holiday {
@@ -37,6 +38,15 @@ impl Holiday {
             return start;
         }
         format!("{start} to {}", short_date(&self.end_date))
+    }
+
+    /// Like `dates`, but `YYYY-MM-DD`: confirmations must show the year, or a
+    /// holiday saved in the wrong one looks right.
+    pub fn full_dates(&self) -> String {
+        if self.start_date == self.end_date {
+            return self.start_date.clone();
+        }
+        format!("{} to {}", self.start_date, self.end_date)
     }
 }
 
@@ -73,7 +83,7 @@ fn validate(
         return Ok(Err(format!(
             "⚠️ That overlaps {} ({}). Edit or remove it first.",
             other.name,
-            other.dates()
+            other.full_dates()
         )));
     }
     Ok(Ok(Holiday {
@@ -120,7 +130,7 @@ pub fn edit(
         ));
     }
     let Some(before) = get(conn, id)? else {
-        return Ok(Err("⚠️ That holiday no longer exists.".to_string()));
+        return Ok(Err(GONE.to_string()));
     };
     let one_day = before.start_date == before.end_date;
     let new_end = match (end, start) {
@@ -242,7 +252,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(
-            err.contains("Lebaran") && err.contains("Mar 9 to Mar 12"),
+            err.contains("Lebaran") && err.contains("2027-03-09 to 2027-03-12"),
             "{err}"
         );
         let next = added(&conn, "Other", "2027-03-13", None);

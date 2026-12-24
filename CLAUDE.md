@@ -279,7 +279,8 @@ src/
                  github_pr_id, and the github_* activity tables - also
                  never pruned; 0009 adds member_leave, uptime_spans and
                  app_meta - all never pruned - plus entries.carried_from
-                 with a unique partial index)
+                 with a unique partial index; 0010 adds holidays, also never
+                 pruned)
   entries.rs     todo/update row DB logic, incl. entries.sow_ref - a
                  purely informational, unvalidated cross-reference into
                  an external scope-of-work doc (e.g. "M1D2"), todo-only.
@@ -354,7 +355,7 @@ src/
                  writes the missed_recorded marker itself, in the same
                  transaction) + backfill_missed (run once at ticker
                  startup: records past unrecorded days within 14 days
-                 that had any entry - covers the bot being down at
+                 that had any entry, except holidays - covers the bot being down at
                  day_summary_time until after midnight)
                  + rederive_member (re-judges one member's recorded days
                  after a leave change). Backfill and rederive judge a past
@@ -514,11 +515,20 @@ src/
                  (ritual days only; weekends skipped unless
                  run_on_weekends), add/remove/list - backs /team leave;
                  remove returns the dates it actually deleted
+  holidays.rs    team-wide holidays (one row per holiday: name + inclusive
+                 start/end): add/edit/remove/list, `on(date)` for readers.
+                 add/edit return Result<Result<_, String>>: outer = DB
+                 fault, inner = user-facing message (bad name/date,
+                 overlap). Readers check at read time - the ticker,
+                 followups::backfill_missed and performance - so recorded
+                 misses and member_leave rows are never touched and
+                 removing a holiday restores them
   performance.rs /team performance data + rendering, serenity-free:
                  performance(conn, start, end, github) -> one
                  MemberPerformance per non-viewer member, ordered by name
                  COLLATE NOCASE then id (expected days = missed_recorded
-                 days from the member's first_seen minus leave/sick;
+                 days from the member's first_seen minus holidays and
+                 leave/sick - leave on a holiday isn't counted;
                  on-time, never above 99% with a miss; missed todo/progress
                  dates on expected days only, by discord_user_id;
                  tasks/done/blocked days; optional GitHub activity via
@@ -642,7 +652,10 @@ src/
                     recorded day in range via followups::rederive_member,
                     remove only the days leave::remove actually deleted;
                     list defaults to the whole month, recap::month_bounds,
-                    and is chunked); `performance` (handle_performance ->
+                    and is chunked); `holiday add|edit|remove|list` (handle_holiday
+                    -> holiday_reply, pure DB + text; `holiday:`
+                    autocomplete via holiday_suggestions; is_active_lead-
+                    gated); `performance` (handle_performance ->
                     build_performance) - is_lead-gated, ephemeral reply
                     with a `performance-<start>_<end>.md` attachment from
                     performance::format_performance_file, no dates = this
@@ -654,7 +667,8 @@ src/
                     pending_today_note (is_ritual_day) when the range
                     includes a today whose missed_recorded marker isn't
                     written yet
-    ticker.rs      creates today's thread early (thread_creation_time,
+    ticker.rs      does nothing on a weekend or holiday (ritual_runs);
+                    creates today's thread early (thread_creation_time,
                     default 08:30) ahead of the todo/progress reminders
                     and the pre-meeting ping (fires at meeting_time minus
                     meeting_reminder_lead_minutes, @mentions everyone),

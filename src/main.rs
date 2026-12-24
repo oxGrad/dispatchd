@@ -7,7 +7,6 @@ mod entries;
 mod followups;
 mod github;
 mod github_login;
-#[allow(dead_code)]
 mod holidays;
 mod init;
 mod leave;

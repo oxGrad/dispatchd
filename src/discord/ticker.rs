@@ -21,10 +21,6 @@ pub(super) fn is_weekend(day: Weekday) -> bool {
     matches!(day, Weekday::Saturday | Weekday::Sunday)
 }
 
-/// Runs forever, checking every `config.ticker_interval_seconds` whether
-/// any of the three daily reminders are due. `tokio::time::interval` fires
-/// immediately on its first tick, which doubles as the doc's "plus a check
-/// on startup" - no special-casing needed.
 /// Whether the standup ritual runs on `date`: not on a holiday, nor on a
 /// weekend unless `run_on_weekends`.
 fn ritual_runs(
@@ -36,6 +32,10 @@ fn ritual_runs(
     Ok((run_on_weekends || !is_weekend(weekday)) && crate::holidays::on(conn, date)?.is_none())
 }
 
+/// Runs forever, checking every `config.ticker_interval_seconds` whether
+/// any of the three daily reminders are due. `tokio::time::interval` fires
+/// immediately on its first tick, which doubles as the doc's "plus a check
+/// on startup" - no special-casing needed.
 pub async fn run(
     http: Arc<Http>,
     db: Arc<Mutex<Connection>>,

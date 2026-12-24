@@ -72,7 +72,8 @@ gets a notice with no mentions asking everyone to submit anyway. A short
 restart doesn't trigger this: only a gap longer than about two ticker
 intervals does. The tech lead can mark a member on leave or sick for a
 day with `/team leave` (see below), which stops the nags and records no
-miss for those days.
+miss for those days, or a day off for everyone with `/team holiday`, which
+keeps the bot silent that day.
 
 All of this happens automatically - you don't run any command to make the
 thread or reminders appear. You only need the commands below to actually
@@ -290,6 +291,29 @@ one = that day); weekends are skipped unless the ritual runs on weekends.
 up to 366 days). Viewers and non-roster users can't be marked. Replies are
 ephemeral.
 
+## `/team holiday` - tech lead only
+
+Marks days off for the whole team, so nobody needs their own
+`/team leave`:
+
+- `/team holiday add name:<name> start:<date> [end:<date>]` - `start` alone
+  is a one-day holiday; add `end` for a longer one (up to 60 days). Holidays
+  can't overlap.
+- `/team holiday edit holiday:<pick> [name] [start] [end]` - changes only
+  what you fill in. A new `start` alone moves a one-day holiday.
+- `/team holiday remove holiday:<pick>`
+- `/team holiday list [start] [end]` - default: this year.
+
+On a holiday the bot posts nothing: no thread, reminders, cut-off alerts or
+day summary, and no misses are recorded. `/todo` and `/progress` still work
+and show up in `/recap`. In `/team performance` a holiday isn't an expected
+day, and leave on it isn't counted as leave.
+
+You can add a holiday after the fact: misses already recorded that day stop
+counting, and count again if you remove it. Removing today's holiday starts
+the day again: reminders already due go out at once and today's cut-offs
+apply. Replies are ephemeral.
+
 ## `/team skip-meeting` - tech lead only
 
 Cancels today's meeting. Posts a fixed note into the standup thread -
@@ -346,7 +370,7 @@ month runs to today). `month:` can't be combined with `start:`/`end:`.
 The reply is a short message with a `.md` file attached, holding:
 
 - **Standup discipline** - per member: days expected (working days the bot
-  recorded, minus leave and sick days), leave and sick day counts, missed
+  recorded, minus holidays, leave and sick days), leave and sick day counts, missed
   `/todo` and missed `/progress` counts, and the share of expected days
   submitted on time. Misses follow the cut-off rules above, and a day whose
   cut-off was waived for downtime is not counted against anyone.
