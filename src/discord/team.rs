@@ -13,7 +13,7 @@ use serenity::all::{
 
 use crate::cutoffs::{self, Rules};
 use crate::leave::{self, LeaveDay, Reason};
-use crate::{entries, followups, members, performance, recap, reminders, status};
+use crate::{entries, followups, holidays, members, performance, recap, reminders, status};
 
 use super::get_option_string;
 use super::recap::{attachment_name, range_label};
@@ -582,6 +582,7 @@ fn build_performance(
         end,
         github.is_some(),
         rules_since.as_deref(),
+        &holidays::list(conn, start, end)?,
     );
     // A DB error here only costs the note, not the report.
     let recorded = reminders::already_sent(conn, today, "missed_recorded").unwrap_or_else(|e| {
@@ -592,7 +593,7 @@ fn build_performance(
     let note = pending_today_note(
         includes_today,
         recorded,
-        is_ritual_day(today, run_on_weekends),
+        is_ritual_day(today, run_on_weekends) && holidays::on(conn, today)?.is_none(),
         day_summary_time,
     );
     let mut content = format!(
@@ -1099,5 +1100,28 @@ mod tests {
         let progress = RemindKind::Progress.reminder_text("456");
         assert!(progress.contains("<@456>"));
         assert!(progress.contains("/progress"));
+    }
+
+    #[test]
+    fn no_pending_note_on_a_holiday() {
+        const DAY: &str = "2026-12-24"; // a Thursday
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.keep().join("d.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO members (discord_user_id, name, role, is_lead) VALUES ('1', 'A', 'senior', 0)",
+            [],
+        )
+        .unwrap();
+        let content = || {
+            build_performance(&conn, DAY, DAY, DAY, None, t("16:00"), false)
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        assert!(content().contains("haven't been recorded yet"));
+        crate::holidays::add(&conn, "H", DAY, None)
+            .unwrap()
+            .unwrap();
+        assert!(!content().contains("haven't been recorded yet"));
     }
 }

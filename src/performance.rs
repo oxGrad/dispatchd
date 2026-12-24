@@ -3,6 +3,7 @@
 
 use crate::entries::short_date;
 use crate::github::report::{MemberActivity, team_activity, window};
+use crate::holidays::{self, Holiday};
 use anyhow::Result;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, params};
@@ -38,12 +39,19 @@ pub fn performance(
     end: &str,
     github: Option<&TimeZone>,
 ) -> Result<Vec<MemberPerformance>> {
-    let recorded = strings(
+    // A holiday isn't a working day: no misses, and leave on it doesn't count.
+    let holidays = holidays::list(conn, start, end)?;
+    let working = |ds: Vec<String>| -> Vec<String> {
+        ds.into_iter()
+            .filter(|d| !holidays.iter().any(|h| h.contains(d)))
+            .collect()
+    };
+    let recorded = working(strings(
         conn,
         "SELECT date FROM reminders_sent WHERE type = 'missed_recorded'
          AND date >= ?1 AND date <= ?2 ORDER BY date",
         params![start, end],
-    )?;
+    )?);
     let activity = match github {
         Some(tz) => Some(team_activity(conn, &window(start, end, tz)?)?),
         None => None,
@@ -67,8 +75,8 @@ pub fn performance(
                 params![id, reason, start, end],
             )
         };
-        let leave_dates = leave_in("leave")?;
-        let sick_dates = leave_in("sick")?;
+        let leave_dates = working(leave_in("leave")?);
+        let sick_dates = working(leave_in("sick")?);
         let off: HashSet<&String> = leave_dates.iter().chain(&sick_dates).collect();
         let missed_any: HashSet<String> = strings(
             conn,
@@ -166,12 +174,20 @@ pub fn format_performance_file(
     end: &str,
     with_github: bool,
     rules_since: Option<&str>,
+    holidays: &[Holiday],
 ) -> String {
     let mut out = format!(
         "# Team performance: {} – {}\n",
         short_date(start),
         short_date(end)
     );
+    if !holidays.is_empty() {
+        let list: Vec<String> = holidays
+            .iter()
+            .map(|h| format!("{} ({})", h.name, h.dates()))
+            .collect();
+        out.push_str(&format!("\n> Holidays: {}\n", list.join(", ")));
+    }
     if let Some(s) = rules_since.filter(|s| start < *s) {
         out.push_str(&format!(
             "\n> Misses before {} were recorded under the old end-of-day rule (no cut-offs).\n",
@@ -416,8 +432,14 @@ mod tests {
     fn file_renders_tables_then_people_and_the_rules_note() {
         let conn = fixture();
         let rows = performance(&conn, "2026-11-01", "2026-11-30", None).unwrap();
-        let file =
-            format_performance_file(&rows, "2026-11-01", "2026-11-30", false, Some("2026-11-03"));
+        let file = format_performance_file(
+            &rows,
+            "2026-11-01",
+            "2026-11-30",
+            false,
+            Some("2026-11-03"),
+            &[],
+        );
         assert!(file.starts_with("# Team performance: Nov 1 – Nov 30\n\n> Misses before Nov 3 were recorded under the old end-of-day rule (no cut-offs).\n"), "{file}");
         assert!(file.contains("## Standup discipline\n\n| Member | Expected | Leave | Sick | Missed /todo | Missed /progress | On time |"));
         assert_eq!(
@@ -446,8 +468,14 @@ mod tests {
             blocked_days: 0,
             github: None,
         }];
-        let file =
-            format_performance_file(&rows, "2026-12-01", "2026-12-05", false, Some("2026-11-03"));
+        let file = format_performance_file(
+            &rows,
+            "2026-12-01",
+            "2026-12-05",
+            false,
+            Some("2026-11-03"),
+            &[],
+        );
         assert!(!file.contains("> Misses before"));
         assert!(file.contains("| —"), "{file}");
     }
@@ -467,7 +495,7 @@ mod tests {
             blocked_days: 0,
             github: None,
         };
-        let file = format_performance_file(&[row], "2026-01-01", "2026-12-31", false, None);
+        let file = format_performance_file(&[row], "2026-01-01", "2026-12-31", false, None, &[]);
         assert_eq!(row_cells(&file, "Near")[6], "99%", "{file}");
     }
 
@@ -506,7 +534,7 @@ mod tests {
         .unwrap();
 
         let rows = performance(&conn, "2026-11-01", "2026-11-30", Some(&TimeZone::UTC)).unwrap();
-        let file = format_performance_file(&rows, "2026-11-01", "2026-11-30", true, None);
+        let file = format_performance_file(&rows, "2026-11-01", "2026-11-30", true, None, &[]);
         assert!(file.contains(
             "| Member | Tasks | Done | Blocked days | PRs merged | PRs open | Reviews | Sub-issues closed |"
         ));
@@ -525,7 +553,7 @@ mod tests {
         )
         .unwrap();
         let rows = performance(&conn, "2026-11-01", "2026-11-30", Some(&TimeZone::UTC)).unwrap();
-        let file = format_performance_file(&rows, "2026-11-01", "2026-11-30", true, None);
+        let file = format_performance_file(&rows, "2026-11-01", "2026-11-30", true, None, &[]);
         let output = file.split("## Output").nth(1).unwrap();
         assert_eq!(
             row_cells(output, "Alya")[4..],
@@ -562,5 +590,46 @@ mod tests {
         assert!(andi("4").missed_todo.is_empty());
         assert_eq!(andi("3").github.as_ref().unwrap().prs_merged.len(), 0);
         assert_eq!(andi("4").github.as_ref().unwrap().prs_merged.len(), 1);
+    }
+
+    #[test]
+    fn a_holiday_is_not_expected_hides_misses_and_beats_leave() {
+        let conn = fixture();
+        let bima = || {
+            performance(&conn, "2026-11-01", "2026-11-30", None)
+                .unwrap()
+                .remove(1)
+        };
+        let before = bima();
+        let h = crate::holidays::add(&conn, "H", "2026-11-04", Some("2026-11-05"))
+            .unwrap()
+            .unwrap();
+        let during = bima();
+        assert_eq!((during.expected, during.on_time), (3, 2));
+        assert!(during.sick_dates.is_empty() && during.missed_todo.is_empty());
+        assert_eq!(during.missed_progress, vec!["2026-11-06"]);
+        crate::holidays::remove(&conn, h.id).unwrap();
+        assert_eq!(bima(), before);
+    }
+
+    #[test]
+    fn the_file_header_lists_holidays() {
+        let conn = fixture();
+        for (name, start, end) in [
+            ("Diwali", "2026-11-04", Some("2026-11-05")),
+            ("Founders", "2026-11-20", None),
+        ] {
+            crate::holidays::add(&conn, name, start, end)
+                .unwrap()
+                .unwrap();
+        }
+        let hs = crate::holidays::list(&conn, "2026-11-01", "2026-11-30").unwrap();
+        let file = format_performance_file(&[], "2026-11-01", "2026-11-30", false, None, &hs);
+        assert!(
+            file.contains("\n> Holidays: Diwali (Nov 4 to Nov 5), Founders (Nov 20)\n"),
+            "{file}"
+        );
+        let none = format_performance_file(&[], "2026-11-01", "2026-11-30", false, None, &[]);
+        assert!(!none.contains("Holidays"));
     }
 }
