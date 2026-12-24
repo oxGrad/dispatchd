@@ -260,7 +260,8 @@ const MISSED_BACKFILL_DAYS: i64 = 14;
 /// days with at least one entry count: a day nobody submitted anything is
 /// far more likely a holiday (or the bot, and with it the ritual, being
 /// off) than the whole team missing it, and recording it would blame
-/// everyone. Weekends are skipped unless `include_weekends`. Uses today's
+/// everyone. Weekends are skipped unless `include_weekends`,
+/// and holidays always. Uses today's
 /// roster minus anyone `first_seen` after that day (added since). Returns the
 /// dates recorded.
 pub fn backfill_missed(
@@ -288,6 +289,9 @@ pub fn backfill_missed(
     for date in dates {
         let weekday = Date::strptime("%Y-%m-%d", &date)?.weekday();
         if !include_weekends && matches!(weekday, Weekday::Saturday | Weekday::Sunday) {
+            continue;
+        }
+        if crate::holidays::on(conn, &date)?.is_some() {
             continue;
         }
         let day = day_cutoffs(conn, rules, &date)?;
@@ -898,5 +902,22 @@ mod tests {
         rederive_member(&conn, "1", &[DATE.into()], &rules, Some("2026-01-01")).unwrap();
         assert!(missed_ids(&conn).is_empty());
         assert!(!crate::reminders::already_sent(&conn, DATE, "missed_recorded").unwrap());
+    }
+
+    #[test]
+    fn backfill_skips_a_holiday_even_if_someone_worked() {
+        let conn = open_test_db();
+        rules_in_force(&conn);
+        seed_member(&conn, "1", "A");
+        entries::insert_todo(&conn, "1", "2026-09-29", "x", None, None).unwrap();
+        crate::holidays::add(&conn, "H", "2026-09-29", None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            backfill_missed(&conn, "2026-10-01", false, &utc_rules())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!crate::reminders::already_sent(&conn, "2026-09-29", "missed_recorded").unwrap());
     }
 }

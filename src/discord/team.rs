@@ -12,6 +12,7 @@ use serenity::all::{
 };
 
 use crate::cutoffs::{self, Rules};
+use crate::holidays::{self, Holiday};
 use crate::leave::{self, LeaveDay, Reason};
 use crate::{entries, followups, members, performance, recap, reminders, status};
 
@@ -21,7 +22,7 @@ use super::recap::{attachment_name, range_label};
 pub fn command() -> CreateCommand {
     CreateCommand::new("team")
         .description(
-            "Tech-lead tools: status, report, reminders, leave, GitHub activity, performance",
+            "Tech-lead tools: status, report, reminders, leave, holidays, GitHub, performance",
         )
         .default_member_permissions(Permissions::MANAGE_GUILD)
         .add_option(CreateCommandOption::new(
@@ -62,6 +63,7 @@ pub fn command() -> CreateCommand {
             "Cancel today's meeting and tell the team you're all caught up",
         ))
         .add_option(leave_group())
+        .add_option(holiday_group())
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::SubCommand,
@@ -162,13 +164,70 @@ fn leave_group() -> CreateCommandOption {
     )
 }
 
-/// `Some((sub, options))` when the top option is the `leave` group.
-pub fn leave_subcommand(options: &[CommandDataOption]) -> Option<(&str, &[CommandDataOption])> {
+fn holiday_group() -> CreateCommandOption {
+    let sub = |name, desc| CreateCommandOption::new(CommandOptionType::SubCommand, name, desc);
+    let text = |name, desc| CreateCommandOption::new(CommandOptionType::String, name, desc);
+    let pick = || {
+        text("holiday", "Which holiday")
+            .required(true)
+            .set_autocomplete(true)
+    };
+    CreateCommandOption::new(
+        CommandOptionType::SubCommandGroup,
+        "holiday",
+        "Team-wide days off: no standup, nothing recorded",
+    )
+    .add_sub_option(
+        sub("add", "Add a holiday for the whole team")
+            .add_sub_option(
+                text("name", "Holiday name")
+                    .required(true)
+                    .max_length(holidays::MAX_NAME_CHARS as u16),
+            )
+            .add_sub_option(
+                text("start", "Start date YYYY-MM-DD (alone: just that day)").required(true),
+            )
+            .add_sub_option(date_option(
+                "end",
+                "Last day YYYY-MM-DD, for more than one day",
+            )),
+    )
+    .add_sub_option(
+        sub("edit", "Change a holiday's name or dates")
+            .add_sub_option(pick())
+            .add_sub_option(
+                text("name", "New name")
+                    .required(false)
+                    .max_length(holidays::MAX_NAME_CHARS as u16),
+            )
+            .add_sub_option(date_option(
+                "start",
+                "New start YYYY-MM-DD (alone: moves a one-day holiday)",
+            ))
+            .add_sub_option(date_option("end", "New last day YYYY-MM-DD")),
+    )
+    .add_sub_option(sub("remove", "Remove a holiday").add_sub_option(pick()))
+    .add_sub_option(
+        sub("list", "List holidays")
+            .add_sub_option(date_option(
+                "start",
+                "Start date YYYY-MM-DD (default: this year)",
+            ))
+            .add_sub_option(date_option(
+                "end",
+                "End date YYYY-MM-DD (default: this year)",
+            )),
+    )
+}
+
+/// `Some((sub, options))` when the top option is the subcommand group `group`.
+pub fn group_subcommand<'a>(
+    options: &'a [CommandDataOption],
+    group: &str,
+) -> Option<(&'a str, &'a [CommandDataOption])> {
     let top = options.first()?;
     match &top.value {
-        CommandDataOptionValue::SubCommandGroup(nested) if top.name == "leave" => {
-            subcommand(nested)
-        }
+        CommandDataOptionValue::SubCommandGroup(nested) if top.name == group => subcommand(nested),
         _ => None,
     }
 }
@@ -582,6 +641,7 @@ fn build_performance(
         end,
         github.is_some(),
         rules_since.as_deref(),
+        &holidays::list(conn, start, end)?,
     );
     // A DB error here only costs the note, not the report.
     let recorded = reminders::already_sent(conn, today, "missed_recorded").unwrap_or_else(|e| {
@@ -592,7 +652,7 @@ fn build_performance(
     let note = pending_today_note(
         includes_today,
         recorded,
-        is_ritual_day(today, run_on_weekends),
+        is_ritual_day(today, run_on_weekends) && holidays::on(conn, today)?.is_none(),
         day_summary_time,
     );
     let mut content = format!(
@@ -647,6 +707,8 @@ pub async fn handle_autocomplete(
 ) {
     let opts = &autocomplete.data.options;
     let response = match subcommand(opts) {
+        // holiday's only autocomplete option is `holiday` (edit, remove)
+        _ if group_subcommand(opts, "holiday").is_some() => holiday_choices(opts, db, timezone),
         // performance's only autocomplete option is `month`
         Some(("performance", sub_opts)) => month_choices(sub_opts, timezone),
         _ => member_choices(opts, db),
@@ -688,11 +750,66 @@ fn month_choices(opts: &[CommandDataOption], timezone: &TimeZone) -> CreateAutoc
     }
 }
 
+/// `(label, "id:<id>")` for up to 25 holidays matching what's typed: upcoming ones
+/// soonest first, then past ones latest first. The label leads with the start
+/// date, since names repeat every year; the prefix keeps a typed number from
+/// passing as a pick.
+fn holiday_suggestions(
+    mut holidays: Vec<Holiday>,
+    today: &str,
+    partial: &str,
+) -> Vec<(String, String)> {
+    let partial = partial.trim().to_lowercase();
+    holidays
+        .retain(|h| h.name.to_lowercase().contains(&partial) || h.start_date.starts_with(&partial));
+    holidays.sort_by(|a, b| a.start_date.cmp(&b.start_date));
+    let (upcoming, past): (Vec<_>, Vec<_>) = holidays
+        .into_iter()
+        .partition(|h| h.end_date.as_str() >= today);
+    upcoming
+        .into_iter()
+        .chain(past.into_iter().rev())
+        .take(25)
+        .map(|h| {
+            (
+                format!("{} · {}", h.start_date, h.name),
+                format!("id:{}", h.id),
+            )
+        })
+        .collect()
+}
+
+fn holiday_choices(
+    opts: &[CommandDataOption],
+    db: &Arc<Mutex<Connection>>,
+    timezone: &TimeZone,
+) -> CreateAutocompleteResponse {
+    let partial = group_subcommand(opts, "holiday")
+        .and_then(|(_, opts)| get_option_string(opts, "holiday"))
+        .unwrap_or_default();
+    let all = {
+        let conn = db.lock().expect("db mutex poisoned");
+        holidays::list(&conn, "0000-01-01", "9999-12-31")
+    };
+    match all {
+        Ok(all) => CreateAutocompleteResponse::new().set_choices(
+            holiday_suggestions(all, &entries::today_in(timezone), &partial)
+                .into_iter()
+                .map(|(label, id)| AutocompleteChoice::new(label, id))
+                .collect(),
+        ),
+        Err(e) => {
+            eprintln!("failed to list holidays for /team holiday autocomplete: {e:#}");
+            CreateAutocompleteResponse::new()
+        }
+    }
+}
+
 fn member_choices(
     opts: &[CommandDataOption],
     db: &Arc<Mutex<Connection>>,
 ) -> CreateAutocompleteResponse {
-    let partial = leave_subcommand(opts)
+    let partial = group_subcommand(opts, "leave")
         .or_else(|| subcommand(opts))
         .and_then(|(_, opts)| get_option_string(opts, "member"))
         .unwrap_or_default()
@@ -879,6 +996,142 @@ pub async fn handle_leave(
 
     let chunks = status::split_into_messages(&reply_text, 1900);
     reply_in_chunks(ctx, command, Ok(chunks), "No leave.", "/team leave").await;
+}
+
+/// `/team holiday`'s string options, as typed.
+struct HolidayOptions<'a> {
+    picked: Option<&'a str>,
+    name: Option<&'a str>,
+    start: Option<&'a str>,
+    end: Option<&'a str>,
+}
+
+fn format_holiday_list(rows: &[Holiday], start: &str, end: &str) -> String {
+    if rows.is_empty() {
+        return format!("No holidays between {start} and {end}.");
+    }
+    let mut out = format!("🎉 **Holidays {start} to {end}**");
+    for h in rows {
+        out.push_str(&format!("\n• {} · {}", h.dates(), h.name));
+    }
+    out
+}
+
+/// Whether a change turns today from a holiday back into a working day, so
+/// the ticker picks the ritual up again on its next tick.
+fn resumes_today(
+    before: &Holiday,
+    after: Option<&Holiday>,
+    today: &str,
+    run_on_weekends: bool,
+) -> bool {
+    is_ritual_day(today, run_on_weekends)
+        && before.contains(today)
+        && !after.is_some_and(|h| h.contains(today))
+}
+
+/// Runs `/team holiday <sub>` and returns the reply; `Err` is a DB fault.
+fn holiday_reply(
+    conn: &Connection,
+    sub: &str,
+    given: &HolidayOptions,
+    today: &str,
+    run_on_weekends: bool,
+) -> anyhow::Result<String> {
+    let (start, end) = (given.start, given.end);
+    if sub == "list" {
+        let range = if start.is_none() && end.is_none() {
+            let year = &today[..4];
+            Ok((format!("{year}-01-01"), format!("{year}-12-31")))
+        } else {
+            recap::resolve_month_or_range(start, end, today, 366)
+        };
+        return Ok(match range {
+            Ok((s, e)) => format_holiday_list(&holidays::list(conn, &s, &e)?, &s, &e),
+            Err(msg) => msg,
+        });
+    }
+    if sub == "add" {
+        let (Some(name), Some(start)) = (given.name, start) else {
+            return Ok("⚠️ Provide a name and a start date.".to_string());
+        };
+        return Ok(match holidays::add(conn, name, start, end)? {
+            Ok(h) => format!("✅ Holiday added: {} ({}).", h.name, h.full_dates()),
+            Err(msg) => msg,
+        });
+    }
+
+    let Some(id) = given
+        .picked
+        .and_then(|p| p.strip_prefix("id:")?.parse::<i64>().ok())
+    else {
+        return Ok("⚠️ Pick a holiday from the suggestions.".to_string());
+    };
+    let (verb, before, after) = if sub == "edit" {
+        match holidays::edit(conn, id, given.name, start, end)? {
+            Ok((before, after)) => ("updated", before, Some(after)),
+            Err(msg) => return Ok(msg),
+        }
+    } else {
+        match holidays::remove(conn, id)? {
+            Some(before) => ("removed", before, None),
+            None => return Ok(holidays::GONE.to_string()),
+        }
+    };
+    let shown = after.as_ref().unwrap_or(&before);
+    let mut reply = format!(
+        "✅ Holiday {verb}: {} ({}).",
+        shown.name,
+        shown.full_dates()
+    );
+    if resumes_today(&before, after.as_ref(), today, run_on_weekends) {
+        reply.push_str(
+            "\nℹ️ Today is a working day again: reminders already due go out shortly and today's cut-offs apply.",
+        );
+    }
+    Ok(reply)
+}
+
+/// `/team holiday add|edit|remove|list`. Lead-only, ephemeral.
+pub async fn handle_holiday(
+    ctx: &SerenityContext,
+    command: &CommandInteraction,
+    sub: &str,
+    options: &[CommandDataOption],
+    db: &Arc<Mutex<Connection>>,
+    timezone: &TimeZone,
+    run_on_weekends: bool,
+) {
+    let user_id = command.user.id.to_string();
+    let today = entries::today_in(timezone);
+    let [picked, name, start, end] =
+        ["holiday", "name", "start", "end"].map(|o| get_option_string(options, o));
+    let given = HolidayOptions {
+        picked: picked.as_deref(),
+        name: name.as_deref(),
+        start: start.as_deref(),
+        end: end.as_deref(),
+    };
+
+    let reply_text = {
+        let conn = db.lock().expect("db mutex poisoned");
+        match members::is_active_lead(&conn, &user_id) {
+            Ok(true) => {
+                holiday_reply(&conn, sub, &given, &today, run_on_weekends).unwrap_or_else(|e| {
+                    eprintln!("/team holiday {sub} failed: {e:#}");
+                    "⚠️ Something went wrong - please try again.".to_string()
+                })
+            }
+            Ok(false) => "⛔ This command is restricted to the tech lead.".to_string(),
+            Err(e) => {
+                eprintln!("failed to check is_active_lead: {e}");
+                "⚠️ Something went wrong checking permissions.".to_string()
+            }
+        }
+    };
+
+    let chunks = status::split_into_messages(&reply_text, 1900);
+    reply_in_chunks(ctx, command, Ok(chunks), "No holidays.", "/team holiday").await;
 }
 
 pub async fn handle_skip_meeting(
@@ -1099,5 +1352,127 @@ mod tests {
         let progress = RemindKind::Progress.reminder_text("456");
         assert!(progress.contains("<@456>"));
         assert!(progress.contains("/progress"));
+    }
+
+    #[test]
+    fn no_pending_note_on_a_holiday() {
+        const DAY: &str = "2026-12-24"; // a Thursday
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.keep().join("d.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO members (discord_user_id, name, role, is_lead) VALUES ('1', 'A', 'senior', 0)",
+            [],
+        )
+        .unwrap();
+        let content = || {
+            build_performance(&conn, DAY, DAY, DAY, None, t("16:00"), false)
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        assert!(content().contains("haven't been recorded yet"));
+        crate::holidays::add(&conn, "H", DAY, None)
+            .unwrap()
+            .unwrap();
+        assert!(!content().contains("haven't been recorded yet"));
+    }
+
+    fn h(id: i64, name: &str, start: &str, end: &str) -> Holiday {
+        Holiday {
+            id,
+            name: name.into(),
+            start_date: start.into(),
+            end_date: end.into(),
+        }
+    }
+
+    #[test]
+    fn holiday_suggestions_put_upcoming_first_and_show_the_year() {
+        let all = vec![
+            h(1, "Christmas", "2025-12-25", "2025-12-25"),
+            h(2, "Lebaran", "2026-03-20", "2026-03-24"),
+            h(3, "Christmas", "2026-12-25", "2026-12-25"),
+            h(4, "Lebaran", "2027-03-09", "2027-03-12"),
+        ];
+        let ids = |partial| -> Vec<String> {
+            holiday_suggestions(all.clone(), "2026-12-25", partial)
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect()
+        };
+        assert_eq!(ids(""), ["id:3", "id:4", "id:2", "id:1"]); // soonest upcoming, then most recent past
+        assert_eq!(ids("christ"), ["id:3", "id:1"]);
+        assert_eq!(ids("2027"), ["id:4"]);
+        let top = &holiday_suggestions(all.clone(), "2026-12-25", "")[0];
+        assert_eq!(top.0, "2026-12-25 · Christmas");
+        let many = (0..30)
+            .map(|i| h(i, "X", "2027-01-01", "2027-01-01"))
+            .collect();
+        assert_eq!(holiday_suggestions(many, "2026-12-25", "").len(), 25);
+    }
+
+    #[test]
+    fn holiday_list_formats_one_line_per_holiday() {
+        let rows = [
+            h(1, "Lebaran", "2027-03-09", "2027-03-12"),
+            h(2, "Christmas", "2027-12-25", "2027-12-25"),
+        ];
+        assert_eq!(
+            format_holiday_list(&rows, "2027-01-01", "2027-12-31"),
+            "🎉 **Holidays 2027-01-01 to 2027-12-31**\n• Mar 9 to Mar 12 · Lebaran\n• Dec 25 · Christmas"
+        );
+        assert_eq!(
+            format_holiday_list(&[], "2027-01-01", "2027-12-31"),
+            "No holidays between 2027-01-01 and 2027-12-31."
+        );
+    }
+
+    #[test]
+    fn today_resumes_only_when_a_working_day_stops_being_a_holiday() {
+        let fri = h(1, "X", "2026-12-25", "2026-12-25");
+        let thu = h(1, "X", "2026-12-24", "2026-12-24");
+        assert!(resumes_today(&fri, None, "2026-12-25", false));
+        assert!(resumes_today(&fri, Some(&thu), "2026-12-25", false));
+        assert!(!resumes_today(&fri, Some(&fri), "2026-12-25", false));
+        assert!(!resumes_today(&thu, None, "2026-12-25", false));
+        let sat = h(1, "X", "2026-12-26", "2026-12-26");
+        assert!(!resumes_today(&sat, None, "2026-12-26", false));
+    }
+
+    #[test]
+    fn a_holiday_that_was_typed_rather_than_picked_gets_a_clear_reply() {
+        let conn = {
+            let dir = tempfile::tempdir().unwrap();
+            crate::db::open(&dir.keep().join("d.sqlite3")).unwrap()
+        };
+        let run = |sub, picked| {
+            let given = HolidayOptions {
+                picked: Some(picked),
+                name: Some("Y"),
+                start: None,
+                end: None,
+            };
+            holiday_reply(&conn, sub, &given, "2026-12-25", false).unwrap()
+        };
+        let added = holidays::add(&conn, "X", "2026-12-25", None)
+            .unwrap()
+            .unwrap();
+        // A bare number must not be taken for whichever holiday has that id.
+        let bare_id = added.id.to_string();
+        for sub in ["edit", "remove"] {
+            for typed in ["Christmas", bare_id.as_str()] {
+                assert_eq!(run(sub, typed), "⚠️ Pick a holiday from the suggestions.");
+            }
+        }
+        let id = format!("id:{}", added.id);
+        assert_eq!(run("edit", &id), "✅ Holiday updated: Y (2026-12-25).");
+        let removed = run("remove", &id);
+        assert!(
+            removed.starts_with(
+                "✅ Holiday removed: Y (2026-12-25).\nℹ️ Today is a working day again"
+            ),
+            "{removed}"
+        );
+        assert_eq!(run("remove", &id), "⚠️ That holiday no longer exists.");
     }
 }

@@ -7,6 +7,7 @@ mod entries;
 mod followups;
 mod github;
 mod github_login;
+mod holidays;
 mod init;
 mod leave;
 mod lock;

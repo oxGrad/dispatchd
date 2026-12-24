@@ -21,6 +21,17 @@ pub(super) fn is_weekend(day: Weekday) -> bool {
     matches!(day, Weekday::Saturday | Weekday::Sunday)
 }
 
+/// Whether the standup ritual runs on `date`: not on a holiday, nor on a
+/// weekend unless `run_on_weekends`.
+fn ritual_runs(
+    conn: &Connection,
+    date: &str,
+    weekday: Weekday,
+    run_on_weekends: bool,
+) -> anyhow::Result<bool> {
+    Ok((run_on_weekends || !is_weekend(weekday)) && crate::holidays::on(conn, date)?.is_none())
+}
+
 /// Runs forever, checking every `config.ticker_interval_seconds` whether
 /// any of the three daily reminders are due. `tokio::time::interval` fires
 /// immediately on its first tick, which doubles as the doc's "plus a check
@@ -89,10 +100,20 @@ async fn tick(
     rules: &crate::cutoffs::Rules,
 ) {
     let now = jiff::Timestamp::now().to_zoned_datetime(config.timezone.clone());
-    if !config.run_on_weekends && is_weekend(now.weekday()) {
-        return;
-    }
     let date = now.date().to_string();
+    let runs = {
+        let conn = db.lock().expect("db mutex poisoned");
+        ritual_runs(&conn, &date, now.weekday(), config.run_on_weekends)
+    };
+    match runs {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            // Skip this tick: a late reminder beats pinging on a holiday.
+            eprintln!("failed to check whether {date} is a holiday: {e:#}");
+            return;
+        }
+    }
     let now_time = now.time();
 
     if is_due(now_time, config.thread_creation_time) {
@@ -1463,5 +1484,20 @@ mod tests {
         for kind in [CutoffKind::Todo, CutoffKind::Progress] {
             assert_eq!(cutoff_alert_for(&conn, &rules, D, kind).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn the_ritual_stops_on_weekends_and_holidays() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.keep().join("d.sqlite3")).unwrap();
+        crate::holidays::add(&conn, "Christmas", "2026-12-25", None)
+            .unwrap()
+            .unwrap();
+        let runs = |date, day, weekends| ritual_runs(&conn, date, day, weekends).unwrap();
+        assert!(runs("2026-12-24", Weekday::Thursday, false));
+        assert!(!runs("2026-12-25", Weekday::Friday, false));
+        assert!(!runs("2026-12-25", Weekday::Friday, true));
+        assert!(!runs("2026-12-26", Weekday::Saturday, false));
+        assert!(runs("2026-12-26", Weekday::Saturday, true));
     }
 }
